@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
-import type { Address } from 'viem'
+import { formatEther, isAddressEqual, type Address, type Hash } from 'viem'
+import { useAccount, useBytecode } from 'wagmi'
 
 import { TokenAmountField } from '@/components/staking/TokenAmountField'
 import { AddressMono } from '@/components/ui/address-mono'
@@ -8,6 +9,8 @@ import { Button } from '@/components/ui/button'
 import { TxCheckNotice } from '@/components/ui/tx-check-notice'
 import { TxDialog } from '@/components/ui/tx-dialog'
 import { TxStepper } from '@/components/ui/tx-stepper'
+import { chain } from '@/config/chains'
+import { getContractAddresses } from '@/config/contracts'
 import { useApprovalFlow } from '@/hooks/useApprovalFlow'
 import { useResetOnWalletChange } from '@/hooks/useResetOnWalletChange'
 import { useSafeQueuedToast } from '@/hooks/useSafeQueuedToast'
@@ -24,8 +27,22 @@ import {
   safeParseEther,
   truncateStakeAddress,
 } from '@/lib/format'
+import {
+  isEoaCode,
+  safeToken,
+  staking,
+  type StakeOrder,
+  type StakeReview,
+} from '@/lib/stakeFunding'
 import { approvalProgressDescription, resolveStakeSteps, stakeStepTitle } from '@/lib/stakeSteps'
 import { resolveTxProgressPhase } from '@/lib/txProgress'
+
+const StakeFunding = lazy(() => import('./StakeFunding'))
+const contracts = getContractAddresses(chain.id)
+const mainnetStake =
+  chain.id === 1 &&
+  isAddressEqual(contracts.token, safeToken) &&
+  isAddressEqual(contracts.staking, staking)
 
 type StakeDialogProps = {
   validator: Address
@@ -33,7 +50,35 @@ type StakeDialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
-export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps) {
+export function StakeDialog(props: StakeDialogProps) {
+  const { address, connector } = useAccount()
+  useResetOnWalletChange(() => props.onOpenChange(false))
+  if (
+    !mainnetStake ||
+    !address ||
+    !connector ||
+    connector.id === 'safe' ||
+    connector.type === 'safe' ||
+    window.self !== window.top
+  )
+    return <StakeForm key={address} {...props} fundingEligible={false} />
+  return <WalletStake key={address} {...props} owner={address} />
+}
+
+function WalletStake({ owner, ...props }: StakeDialogProps & { owner: Address }) {
+  const code = useBytecode({ address: owner, chainId: 1 })
+  return <StakeForm {...props} fundingEligible={code.isSuccess && isEoaCode(code.data)} />
+}
+
+function StakeForm({
+  validator,
+  open,
+  onOpenChange,
+  fundingEligible,
+}: StakeDialogProps & { fundingEligible: boolean }) {
+  const [funding, setFunding] = useState<{ review: StakeReview; order?: StakeOrder }>()
+  const [fundingBusy, setFundingBusy] = useState(false)
+  const [credit, setCredit] = useState<{ hash: Hash; amount: bigint }>()
   const [amount, setAmount] = useState('')
   const [showUnlimitedApproval, setShowUnlimitedApproval] = useState(false)
   const { walletReady, wrongNetwork, address } = useWalletReady()
@@ -96,7 +141,43 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
   const hasZeroBalance = balanceValue !== undefined && balanceValue === 0n
   const insufficientBalance =
     balanceValue !== undefined && parsedAmount > 0n && parsedAmount > balanceValue
+  const canFund =
+    fundingEligible &&
+    walletReady &&
+    !stakeBlocked &&
+    !validatorsError &&
+    validatorInfo &&
+    typeof stakeOnValidatorWei === 'bigint' &&
+    withdrawDelay !== undefined &&
+    balanceValue !== undefined
+  function openFunding(resume: boolean) {
+    if (
+      !canFund ||
+      !address ||
+      !validatorInfo ||
+      balanceValue === undefined ||
+      typeof stakeOnValidatorWei !== 'bigint' ||
+      withdrawDelay === undefined
+    )
+      return
+    const review = {
+      owner: address,
+      validator,
+      position: stakeOnValidatorWei,
+      commission: validatorInfo.commission,
+      delay: withdrawDelay,
+    }
+    if (resume) setFunding({ review })
+    else if (parsedAmount > balanceValue) {
+      setFunding({
+        review,
+        order: { ...review, amount: parsedAmount, shortfall: parsedAmount - balanceValue },
+      })
+    }
+  }
+
   const canDelegate =
+    !funding &&
     walletReady &&
     !stakeBlocked &&
     parsedAmount > 0n &&
@@ -115,9 +196,9 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
     isApprovalPending ||
     isStakeSafeQueued
 
-  const txSucceeded = isStaked || isBatchSuccess
+  const txSucceeded = isStaked || isBatchSuccess || !!credit
   const stakeSteps = resolveStakeSteps({ supportsBatching, needsApproval, approvedInSession })
-  const showStepper = stakeSteps.twoStep && !txSucceeded
+  const showStepper = !funding && stakeSteps.twoStep && !txSucceeded
 
   const stakeSimulation = useStakeSimulation(
     validator,
@@ -127,6 +208,9 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
 
   const resetDialogState = useCallback(() => {
     setAmount('')
+    setFunding(undefined)
+    setCredit(undefined)
+    setFundingBusy(false)
     setShowUnlimitedApproval(false)
     resetApprovalFlow()
     resetStake()
@@ -149,7 +233,6 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
   const walletBalanceLabel = balanceValue !== undefined ? formatTokenAmount(balanceValue) : '—'
 
   useSafeQueuedToast(isStakeSafeQueued)
-  useResetOnWalletChange(() => handleOpenChange(false))
 
   useTxSuccessNotify(isStaked, () => {
     toast.success('Stake confirmed', {
@@ -182,14 +265,14 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
     isSigning: isSigningTx || isBatchSigning || isSigningApproval,
   })
   const progressTxHash = txSucceeded
-    ? (stakeTxHash ?? batchTxHash)
+    ? (credit?.hash ?? stakeTxHash ?? batchTxHash)
     : isSigningApproval || isConfirmingApproval
       ? approvalTxHash
       : isBatchSigning || isBatchConfirming
         ? batchTxHash
         : stakeTxHash
   const progressDescription = txSucceeded
-    ? `Staked ${amount || '0'} SAFE to ${validatorLabel}.`
+    ? `Staked ${credit ? formatEther(credit.amount) : amount || '0'} SAFE to ${validatorLabel}.`
     : isSigningApproval || isConfirmingApproval
       ? approvalProgressDescription(amount, approvalType)
       : undefined
@@ -203,7 +286,11 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
       }
     : null
 
-  const actions = isBatchFlow ? (
+  const actions = funding ? null : fundingEligible && insufficientBalance ? (
+    <Button type="button" disabled={!canFund} onClick={() => openFunding(false)}>
+      Fund from another chain
+    </Button>
+  ) : isBatchFlow ? (
     <Button
       type="button"
       className="font-semibold"
@@ -269,8 +356,9 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
       title="Stake SAFE"
       progress={progress}
       {...(showStepper ? { progressTitle: stakeStepTitle(stakeSteps.current) } : {})}
-      dismissLocked={isSigningTx || isBatchSigning || isSigningApproval}
-      cancelDisabled={txBusy}
+      networkSwitchInProgress={fundingBusy}
+      dismissLocked={fundingBusy || isSigningTx || isBatchSigning || isSigningApproval}
+      cancelDisabled={txBusy || fundingBusy}
       footerClassName="flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-end"
       actions={actions}
     >
@@ -310,30 +398,56 @@ export function StakeDialog({ validator, open, onOpenChange }: StakeDialogProps)
         </p>
       ) : null}
 
-      <TokenAmountField
-        inputId="stake-amount"
-        hintId="stake-hint"
-        value={amount}
-        onChange={setAmount}
-        disabled={stakeBlocked || hasZeroBalance || wrongNetwork}
-        invalid={insufficientBalance && !hasZeroBalance}
-        {...(balanceValue !== undefined ? { maxAmount: balanceValue } : {})}
-        maxDisabled={stakeBlocked || hasZeroBalance || balanceValue === undefined || wrongNetwork}
-        hintLabel="Wallet balance"
-        hintValue={walletBalanceLabel}
-        {...(insufficientBalance && !hasZeroBalance ? { errorMessage: 'Insufficient SAFE.' } : {})}
-        {...(hasZeroBalance ? { emptyMessage: 'You do not have enough SAFE to stake.' } : {})}
-      />
+      {funding &&
+      address &&
+      isAddressEqual(address, funding.review.owner) &&
+      isAddressEqual(validator, funding.review.validator) ? (
+        <Suspense fallback={<p role="status">Opening funding…</p>}>
+          <StakeFunding {...funding} onBusy={setFundingBusy} onCredit={setCredit} />
+        </Suspense>
+      ) : (
+        <>
+          <TokenAmountField
+            inputId="stake-amount"
+            hintId="stake-hint"
+            value={amount}
+            onChange={setAmount}
+            disabled={stakeBlocked || (hasZeroBalance && !fundingEligible) || wrongNetwork}
+            invalid={insufficientBalance && !hasZeroBalance && !fundingEligible}
+            {...(balanceValue !== undefined ? { maxAmount: balanceValue } : {})}
+            maxDisabled={
+              stakeBlocked || hasZeroBalance || balanceValue === undefined || wrongNetwork
+            }
+            hintLabel="Wallet balance"
+            hintValue={walletBalanceLabel}
+            {...(insufficientBalance && !hasZeroBalance && !fundingEligible
+              ? { errorMessage: 'Insufficient SAFE.' }
+              : {})}
+            {...(hasZeroBalance && !fundingEligible
+              ? { emptyMessage: 'You do not have enough SAFE to stake.' }
+              : {})}
+          />
 
-      <TxCheckNotice simulation={stakeSimulation} />
+          {fundingEligible && !txBusy && (
+            <Button
+              type="button"
+              variant="link"
+              disabled={!canFund}
+              onClick={() => openFunding(true)}
+            >
+              Check previous funding
+            </Button>
+          )}
+          <TxCheckNotice simulation={stakeSimulation} />
 
-      {showStepper ? <TxStepper steps={stakeSteps.steps} /> : null}
-      {isBatchFlow ? (
-        <p className="m-0 text-xs text-text-muted">
-          Your wallet bundles the approval and the stake into one confirmation.
-        </p>
-      ) : null}
-
+          {showStepper ? <TxStepper steps={stakeSteps.steps} /> : null}
+          {isBatchFlow ? (
+            <p className="m-0 text-xs text-text-muted">
+              Your wallet bundles the approval and the stake into one confirmation.
+            </p>
+          ) : null}
+        </>
+      )}
       <div className="border-t border-border">
         <div className="pt-3 pb-0.5 font-mono text-3xs font-medium uppercase tracking-caps-lg text-text-subtle">
           Before you stake

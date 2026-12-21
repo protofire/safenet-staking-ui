@@ -168,6 +168,15 @@ describe('StakeDialog', () => {
       expect(screen.getByText('7 days')).toBeInTheDocument()
     })
 
+    it('closes and clears the stake when the connected wallet changes', () => {
+      const { rerender } = renderDialog()
+      typeAmount('5')
+      useAccount.mockReturnValue(stubConnectedAccount({ address: TEST_VALIDATOR }))
+      rerender()
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+      expect(amountInput()).toHaveValue('')
+    })
+
     it('disables Stake until an amount is entered', () => {
       renderDialog()
 

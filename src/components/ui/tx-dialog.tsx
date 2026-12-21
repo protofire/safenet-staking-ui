@@ -31,6 +31,7 @@ type TxDialogProps = {
   title: string
   progress?: TxDialogProgress | null
   progressTitle?: string
+  networkSwitchInProgress?: boolean
   dismissLocked?: boolean
   cancelDisabled?: boolean
   cancelLabel?: string
@@ -49,6 +50,7 @@ export function TxDialog({
   title,
   progress = null,
   progressTitle,
+  networkSwitchInProgress = false,
   dismissLocked = false,
   cancelDisabled = false,
   cancelLabel = 'Cancel',
@@ -110,7 +112,9 @@ export function TxDialog({
         ) : (
           <>
             <DialogBody className={cn('gap-5', bodyClassName)}>
-              <WrongNetworkPrompt className={WRONG_NETWORK_PROMPT_CLASS} />
+              {!networkSwitchInProgress && (
+                <WrongNetworkPrompt className={WRONG_NETWORK_PROMPT_CLASS} />
+              )}
               {children}
             </DialogBody>
             <DialogFooter className={footerClassName}>
@@ -123,7 +127,7 @@ export function TxDialog({
               >
                 {cancelLabel}
               </Button>
-              {wrongNetwork ? <SwitchNetworkButton /> : actions}
+              {wrongNetwork && !networkSwitchInProgress ? <SwitchNetworkButton /> : actions}
             </DialogFooter>
           </>
         )}
